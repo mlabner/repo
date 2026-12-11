@@ -1,0 +1,88 @@
+name: Update Feather Repo
+on:
+  release:
+    types: [published, edited, created]
+
+jobs:
+  update-json:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Update JSON
+        env:
+          # We pass the assets directly to a variable for jq to process
+          ASSETS_JSON: ${{ toJson(github.event.release.assets) }}
+        run: |
+          # 1. Metadata Extraction
+          BODY="${{ github.event.release.body }}"
+          TARGET_ID=$(echo "$BODY" | grep -i "BundleID:" | head -n 1 | awk '{print $2}' | tr -d '\r' | xargs)
+          APP_NAME=$(echo "$BODY" | grep -i "Name:" | head -n 1 | cut -d':' -f2- | sed 's/^[[:space:]]*//' | tr -d '\r' | xargs)
+          
+          # 2. Precision Asset Capture
+          # Look specifically for your new standardized filename
+          ICON_URL=$(echo "$ASSETS_JSON" | jq -r '.[] | select(.name == "app-icon.png") | .browser_download_url' | head -n 1)
+          
+          # Fallback: If app-icon.png isn't found, look for ANY png/jpg as a backup
+          if [ -z "$ICON_URL" ] || [ "$ICON_URL" == "null" ]; then
+            ICON_URL=$(echo "$ASSETS_JSON" | jq -r '.[] | select(.name | test("\\.(png|jpg|jpeg)$"; "i")) | .browser_download_url' | head -n 1)
+          fi
+
+          DOWNLOAD_URL=$(echo "$ASSETS_JSON" | jq -r '.[] | select(.name | test("\\.ipa$"; "i")) | .browser_download_url' | head -n 1)
+          SIZE=$(echo "$ASSETS_JSON" | jq -r '.[] | select(.name | test("\\.ipa$"; "i")) | .size' | head -n 1 || echo "0")
+
+          # 3. Validation & Setup
+          if [ -z "$TARGET_ID" ] || [ -z "$APP_NAME" ]; then
+            echo "Error: Missing Name or BundleID."
+            exit 1
+          fi
+
+          if [ ! -f source.json ] || [ ! -s source.json ]; then
+             echo '{"name":"mlabner Repo","iconURL":"https://raw.githubusercontent.com/mlabner/repo/refs/heads/main/Repo%20Icon.png","identifier":"com.mlabner.repo","apps":[]}' > source.json
+          fi
+
+          VERSION="${{ github.event.release.tag_name }}"
+          CLEAN_VERSION=$(echo $VERSION | sed 's/v//')
+          DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          # 4. JSON Update
+          # We use a cleaner check: if $icon is empty/null, we use the existing one or null.
+          jq --arg id "$TARGET_ID" --arg name "$APP_NAME" --arg ver "$CLEAN_VERSION" --arg url "$DOWNLOAD_URL" --arg icon "$ICON_URL" --arg size "$SIZE" --arg date "$DATE" \
+             'if (.apps | any(.bundleIdentifier == $id)) then 
+                (.apps[] | select(.bundleIdentifier == $id)) |= (
+                  .name = $name | 
+                  .version = $ver | 
+                  .downloadURL = $url | 
+                  .size = ($size | tonumber) | 
+                  .versionDate = $date | 
+                  .iconURL = (if ($icon != "" and $icon != "null") then $icon else .iconURL end)
+                )
+              else 
+                .apps = [{
+                  "name": $name, 
+                  "bundleIdentifier": $id, 
+                  "developerName": "mlabner", 
+                  "version": $ver, 
+                  "versionDate": $date, 
+                  "downloadURL": $url, 
+                  "iconURL": (if ($icon != "" and $icon != "null") then $icon else null end), 
+                  "size": ($size | tonumber), 
+                  "tintColor": "007AFF"
+                }] + .apps 
+              end' source.json > updated.json
+          
+          mv updated.json source.json
+
+      - name: Commit and Push
+        run: |
+          git config --global user.name "GitHub Action"
+          git config --global user.email "action@github.com"
+          git add source.json
+          git commit -m "Repo Update: ${{ github.event.release.tag_name }}" || exit 0
+          git pull --rebase origin main
+          git push origin HEAD:main
